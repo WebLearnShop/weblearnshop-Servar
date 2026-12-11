@@ -1,11 +1,12 @@
 import { GoogleGenAI } from "@google/genai";
+import { generateClientTokenFromReadWriteToken, handleUpload, type HandleUploadBody } from "@vercel/blob/client";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import express, { NextFunction, Request, Response } from "express";
+import express, { CookieOptions, NextFunction, Request, Response } from "express";
 import { ENV } from "./config/env.ts";
 import { JsonRow } from "./db/models.ts";
-import { connectMongo, hydrateStateFromMongo, isMongoActive, scheduleMongoSync } from "./db/mongo.ts";
+import { connectMongo, flushStateToMongoNow, hydrateStateFromMongo, isMongoActive } from "./db/mongo.ts";
 import { ensureSeededSuperAdmin, hashPasswordScrypt } from "./db/seedAdmin.ts";
 import {
   apiRateLimiter,
@@ -223,7 +224,7 @@ function createBaseState(): DbState {
   };
 }
 
-function normalizeDb(raw: any): DbState {
+export function normalizeDb(raw: any): DbState {
   const base = createBaseState();
   const out: any = { ...base, ...(raw && typeof raw === "object" ? raw : {}) };
   out.setupClaimed = true;
@@ -262,7 +263,14 @@ function normalizeDb(raw: any): DbState {
   return out as DbState;
 }
 
+function isReadOnlyRuntime(): boolean {
+  return ENV.IS_VERCEL || ENV.NODE_ENV === "production";
+}
+
 function loadLocalDb(): DbState {
+  if (isReadOnlyRuntime() || ENV.MONGODB_URI) {
+    return createBaseState();
+  }
   try {
     if (fs.existsSync(DB_FILE)) {
       const parsed = JSON.parse(fs.readFileSync(DB_FILE, "utf8"));
@@ -275,6 +283,10 @@ function loadLocalDb(): DbState {
 }
 
 let db: DbState = loadLocalDb();
+let dbDirty = false;
+let initializedOnce = false;
+let lastHydratedAt = 0;
+let initInFlight: Promise<void> | null = null;
 
 export function getDbSnapshot(): DbState {
   return db;
@@ -284,19 +296,85 @@ export function persistDbSnapshot(nextDb?: DbState): void {
   if (nextDb) {
     db = normalizeDb(nextDb);
   }
-  try {
-    fs.mkdirSync(DATA_DIR, { recursive: true });
-    const tmp = `${DB_FILE}.tmp`;
-    fs.writeFileSync(tmp, JSON.stringify(db, null, 2), "utf8");
-    fs.renameSync(tmp, DB_FILE);
-  } catch (err) {
-    console.error("[DB] Local fallback write warning:", (err as Error)?.message || err);
+  dbDirty = true;
+  if (!isReadOnlyRuntime() && !ENV.MONGODB_URI && !isMongoActive()) {
+    try {
+      fs.mkdirSync(DATA_DIR, { recursive: true });
+      const tmp = `${DB_FILE}.tmp`;
+      fs.writeFileSync(tmp, JSON.stringify(db, null, 2), "utf8");
+      fs.renameSync(tmp, DB_FILE);
+    } catch (err) {
+      console.error("[DB] Local fallback write warning:", (err as Error)?.message || err);
+    }
   }
-  scheduleMongoSync(db as unknown as Record<string, any>);
+}
+
+let flushInFlight: Promise<void> | null = null;
+
+export async function flushPendingMongoWrites(): Promise<void> {
+  if (!dbDirty) return;
+  if (!(isMongoActive() || (ENV.MONGODB_URI && (await connectMongo())))) return;
+  if (flushInFlight) {
+    await flushInFlight;
+    if (!dbDirty) return;
+  }
+  flushInFlight = (async () => {
+    while (dbDirty) {
+      dbDirty = false;
+      await flushStateToMongoNow(db as unknown as Record<string, any>);
+    }
+  })().finally(() => {
+    flushInFlight = null;
+  });
+  await flushInFlight;
 }
 
 function saveDb() {
   persistDbSnapshot();
+}
+
+export async function ensureServerlessReady(forceRefresh = false): Promise<void> {
+  const needsColdInit = !initializedOnce;
+  const needsVercelRefresh =
+    ENV.IS_VERCEL && Boolean(ENV.MONGODB_URI) && !dbDirty && (forceRefresh || Date.now() - lastHydratedAt > 1500);
+
+  if (!needsColdInit && !needsVercelRefresh) {
+    return;
+  }
+
+  if (initInFlight) {
+    await initInFlight;
+    return;
+  }
+
+  initInFlight = (async () => {
+    const connected = await connectMongo();
+    if (connected) {
+      const mongoState = await hydrateStateFromMongo(db as unknown as Record<string, any>);
+      if (mongoState) {
+        db = normalizeDb(mongoState);
+        lastHydratedAt = Date.now();
+      }
+    }
+
+    if (!initializedOnce || !db.users.some((u) => u.role === "super_admin")) {
+      const seedResult = ensureSeededSuperAdmin(db, hashPasswordScrypt);
+      if (seedResult.seeded) {
+        console.log(`[Auth] Super Admin ready (${seedResult.email})`);
+        dbDirty = true;
+        if (connected) {
+          await flushPendingMongoWrites();
+        } else {
+          persistDbSnapshot();
+        }
+      }
+    }
+    initializedOnce = true;
+  })().finally(() => {
+    initInFlight = null;
+  });
+
+  await initInFlight;
 }
 
 function uid(prefix: string): string {
@@ -496,19 +574,34 @@ function extractToken(req: Request): string {
   return cookies[SESSION_COOKIE] || "";
 }
 
-function setSessionCookie(res: Response, token: string) {
-  const secure = ENV.NODE_ENV === "production";
-  res.cookie(SESSION_COOKIE, token, {
-    httpOnly: true,
-    sameSite: "lax",
-    secure,
-    path: "/",
-    maxAge: 14 * 24 * 60 * 60 * 1000,
-  });
+function isCrossSiteHttps(req: Request): boolean {
+  const proto = String(req.headers["x-forwarded-proto"] || "").split(",")[0].trim().toLowerCase();
+  return ENV.NODE_ENV === "production" || ENV.IS_VERCEL || req.secure || proto === "https";
 }
 
-function clearSessionCookie(res: Response) {
-  res.clearCookie(SESSION_COOKIE, { path: "/" });
+function setSessionCookie(req: Request, res: Response, token: string) {
+  const crossSite = isCrossSiteHttps(req);
+  const opts: CookieOptions & { partitioned?: boolean } = {
+    httpOnly: true,
+    sameSite: crossSite ? "none" : "lax",
+    secure: crossSite,
+    path: "/",
+    maxAge: 14 * 24 * 60 * 60 * 1000,
+  };
+  if (crossSite) opts.partitioned = true;
+  res.cookie(SESSION_COOKIE, token, opts);
+}
+
+function clearSessionCookie(req: Request, res: Response) {
+  const crossSite = isCrossSiteHttps(req);
+  const opts: CookieOptions & { partitioned?: boolean } = {
+    httpOnly: true,
+    sameSite: crossSite ? "none" : "lax",
+    secure: crossSite,
+    path: "/",
+  };
+  if (crossSite) opts.partitioned = true;
+  res.clearCookie(SESSION_COOKIE, opts);
 }
 
 function createSession(userId: string): string {
@@ -787,11 +880,32 @@ function buildMcqLeaderboard(courseId?: string) {
   return rows.map((r, idx) => ({ ...r, mcqRank: idx + 1 }));
 }
 
-function signVideoTicket(fileName: string, exp: number): string {
+function signVideoTicket(payload: string, exp: number): string {
   return crypto
     .createHmac("sha256", ENV.VIDEO_TICKET_SECRET)
-    .update(`${fileName}|${exp}`)
+    .update(`${payload}|${exp}`)
     .digest("hex");
+}
+
+function isVercelBlobUrl(raw: string): boolean {
+  try {
+    const u = new URL(raw);
+    return u.protocol === "https:" && u.hostname.endsWith(".blob.vercel-storage.com");
+  } catch {
+    return false;
+  }
+}
+
+function verifyVideoTicket(payload: string, exp: number, sig: string): boolean {
+  if (!Number.isFinite(exp) || exp <= Date.now() || !sig) return false;
+  try {
+    const expected = signVideoTicket(payload, exp);
+    const a = Buffer.from(sig, "hex");
+    const b = Buffer.from(expected, "hex");
+    return a.length > 0 && a.length === b.length && crypto.timingSafeEqual(a, b);
+  } catch {
+    return false;
+  }
 }
 
 function isCourseGuardConfigured(): boolean {
@@ -809,7 +923,7 @@ function verifyCourseGuardPassword(input: string): boolean {
   return verifyPassword(pass, db.courseActionPasscodeHash);
 }
 
-function createApp() {
+export function createApp(options: { apiOnly?: boolean } = {}) {
   const app = express();
   app.set("trust proxy", 1);
 
@@ -819,6 +933,39 @@ function createApp() {
   app.use(express.urlencoded({ extended: true, limit: "25mb" }));
   app.use(sanitizeNoSqlInput);
   app.use("/api", apiRateLimiter);
+
+  // Ensure MongoDB connection + hydration + Super Admin seed before API routes,
+  // and flush any pending database writes to MongoDB before sending JSON responses.
+  app.use("/api", async (_req, res, next) => {
+    try {
+      await ensureServerlessReady();
+    } catch (err) {
+      next(err);
+      return;
+    }
+    const origJson = res.json.bind(res);
+    res.json = ((body: any) => {
+      if (dbDirty && (isMongoActive() || ENV.MONGODB_URI)) {
+        flushPendingMongoWrites()
+          .catch((err) => console.error("[DB] Flush error:", err))
+          .finally(() => origJson(body));
+        return res;
+      }
+      return origJson(body);
+    }) as typeof res.json;
+    next();
+  });
+
+  if (options.apiOnly || ENV.IS_VERCEL || process.env.API_ONLY === "true") {
+    app.get("/", (_req, res) => {
+      res.json({
+        ok: true,
+        service: "Web Learn Shop API",
+        database: isMongoActive() ? "mongodb" : "local-fallback",
+        timestamp: nowIso(),
+      });
+    });
+  }
 
   // =========================================================================
   // HEALTH & SETUP STATUS (Super Admin Registration Permanently Disabled)
@@ -881,7 +1028,7 @@ function createApp() {
       recordStudentActivity(String(user.id));
     }
     saveDb();
-    setSessionCookie(res, token);
+    setSessionCookie(req, res, token);
     res.json({ ok: true, token, user: sanitizeUser(user) });
   });
 
@@ -891,14 +1038,14 @@ function createApp() {
       db.sessions = db.sessions.filter((s) => s.token !== token);
       saveDb();
     }
-    clearSessionCookie(res);
+    clearSessionCookie(req, res);
     res.json({ ok: true });
   });
 
   app.post("/api/logout-all", requireAuth, (req: AuthedRequest, res) => {
     db.sessions = db.sessions.filter((s) => s.userId !== req.user!.id);
     saveDb();
-    clearSessionCookie(res);
+    clearSessionCookie(req, res);
     res.json({ ok: true });
   });
 
@@ -978,7 +1125,7 @@ function createApp() {
     addAuditLog(name, "register", `New ${accountType} registered (${email})`);
     notifyUsers(staffIds(), `New ${accountType} registered: ${name} (${email})`);
     saveDb();
-    setSessionCookie(res, token);
+    setSessionCookie(req, res, token);
     res.status(201).json({ ok: true, token, user: sanitizeUser(user) });
   });
 
@@ -2643,12 +2790,115 @@ function createApp() {
     res.json({ ok: true, course: c });
   });
 
-  // Video upload & signed Range streaming
+  // Video upload (Vercel Blob direct client upload + local dev fallback) & signed streaming
+  app.get("/api/admin/course-videos/config", requirePerm("courses", "u"), (_req, res) => {
+    if (ENV.BLOB_READ_WRITE_TOKEN) {
+      res.json({ ok: true, mode: "blob", maxMb: 500 });
+      return;
+    }
+    if (isReadOnlyRuntime()) {
+      res.json({
+        ok: false,
+        mode: "unconfigured",
+        error: "BLOB_READ_WRITE_TOKEN is not configured on the backend.",
+      });
+      return;
+    }
+    res.json({ ok: true, mode: "local", maxMb: 150 });
+  });
+
+  app.post("/api/admin/course-videos/blob-token", requirePerm("courses", "u"), async (req, res) => {
+    if (!ENV.BLOB_READ_WRITE_TOKEN) {
+      res.json({
+        ok: true,
+        mode: isReadOnlyRuntime() ? "unconfigured" : "local",
+      });
+      return;
+    }
+    try {
+      const rawName = String(req.body?.fileName || "video.mp4");
+      const safeBase = path
+        .basename(rawName)
+        .replace(/[^a-zA-Z0-9._-]/g, "_")
+        .slice(0, 80) || "video.mp4";
+      const pathname = `course-videos/${Date.now()}_${crypto.randomBytes(4).toString("hex")}_${safeBase}`;
+      const clientToken = await generateClientTokenFromReadWriteToken({
+        pathname,
+        token: ENV.BLOB_READ_WRITE_TOKEN,
+        allowedContentTypes: [
+          "video/mp4",
+          "video/webm",
+          "video/quicktime",
+          "video/x-matroska",
+          "video/ogg",
+        ],
+        maximumSizeInBytes: 500 * 1024 * 1024,
+        addRandomSuffix: true,
+      });
+      res.json({ ok: true, mode: "blob", clientToken, pathname });
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        error: (err as Error)?.message || "Could not generate video upload token.",
+      });
+    }
+  });
+
+  app.post("/api/admin/course-videos/blob-upload", async (req, res) => {
+    if (!ENV.BLOB_READ_WRITE_TOKEN) {
+      res.status(503).json({ ok: false, error: "Vercel Blob storage is not configured." });
+      return;
+    }
+    try {
+      const jsonResponse = await handleUpload({
+        body: req.body as HandleUploadBody,
+        request: req,
+        token: ENV.BLOB_READ_WRITE_TOKEN,
+        onBeforeGenerateToken: async (pathname) => {
+          const user = getAuthUser(req);
+          if (!user || !userCan(user, "courses", "u")) {
+            throw new Error("Authentication or course permission required.");
+          }
+          if (!String(pathname || "").startsWith("course-videos/")) {
+            throw new Error("Invalid video upload path.");
+          }
+          return {
+            allowedContentTypes: [
+              "video/mp4",
+              "video/webm",
+              "video/quicktime",
+              "video/x-matroska",
+              "video/ogg",
+            ],
+            maximumSizeInBytes: 500 * 1024 * 1024,
+            addRandomSuffix: true,
+            tokenPayload: JSON.stringify({ userId: user.id }),
+          };
+        },
+        onUploadCompleted: async () => {
+          // Video URL is saved on the lesson when the admin submits the lesson form.
+        },
+      });
+      res.json(jsonResponse);
+    } catch (err) {
+      const msg = (err as Error)?.message || "Blob upload handshake failed.";
+      const code = msg.includes("Authentication") || msg.includes("permission") ? 403 : 400;
+      res.status(code).json({ ok: false, error: msg });
+    }
+  });
+
   app.post(
     "/api/admin/course-videos/upload",
     requirePerm("courses", "u"),
     express.raw({ type: () => true, limit: "155mb" }),
     (req, res) => {
+      if (isReadOnlyRuntime()) {
+        res.status(400).json({
+          ok: false,
+          error: "Direct upload to Vercel Blob is required in production. Configure BLOB_READ_WRITE_TOKEN.",
+        });
+        return;
+      }
       try {
         fs.mkdirSync(VIDEO_UPLOAD_DIR, { recursive: true });
         const orig = String(req.headers["x-file-name"] || "video.mp4");
@@ -2667,18 +2917,98 @@ function createApp() {
     }
   );
 
-  app.get("/api/courses/:courseId/lessons/:lessonId/video-ticket", requireAuth, (req, res) => {
+  app.get("/api/courses/:courseId/lessons/:lessonId/video-ticket", requireAuth, (req: AuthedRequest, res) => {
+    const me = req.user!;
     const course = db.courses.find((c) => c.id === req.params.courseId);
     const lesson = (course?.lessons || []).find((l: JsonRow) => l.id === req.params.lessonId);
-    const url = String(lesson?.videoUrl || "");
-    if (!url.startsWith("/api/course-videos/")) {
-      res.status(400).json({ ok: false, error: "Not a local course video." });
+    if (!course || !lesson) {
+      res.status(404).json({ ok: false, error: "Lesson not found." });
       return;
     }
-    const fileName = path.basename(url);
+
+    const isStaffUser = me.role !== "student" && me.role !== "client";
+    const hasEnrolled = db.studentProgress.some((p) => p.userId === me.id && p.courseId === course.id);
+    const hasApprovedPurchase = db.coursePurchases.some(
+      (p) => p.userId === me.id && p.courseId === course.id && p.status === "approved"
+    );
+    const isFreeOpen = Number(course.price || 0) === 0 && !isCourseAdmissionClosed(course);
+    if (!isStaffUser && !course.unlocked && !hasEnrolled && !hasApprovedPurchase && !isFreeOpen) {
+      res.status(403).json({ ok: false, error: "Please enroll in this course to watch lessons." });
+      return;
+    }
+
+    const url = String(lesson.videoUrl || "").trim();
+    const isBlobVideo = isVercelBlobUrl(url);
+    const isLocalVideo = url.startsWith("/api/course-videos/");
+    if (!isBlobVideo && !isLocalVideo) {
+      res.status(400).json({ ok: false, error: "Not an uploaded course video." });
+      return;
+    }
+
     const exp = Date.now() + 2 * 60 * 60 * 1000;
-    const sig = signVideoTicket(fileName, exp);
-    res.json({ ok: true, url: `/api/course-videos/${encodeURIComponent(fileName)}?exp=${exp}&sig=${sig}` });
+    const sig = signVideoTicket(`${course.id}|${lesson.id}`, exp);
+    res.json({
+      ok: true,
+      url: `/api/course-videos/stream?courseId=${encodeURIComponent(course.id)}&lessonId=${encodeURIComponent(lesson.id)}&exp=${exp}&sig=${sig}`,
+    });
+  });
+
+  app.get("/api/course-videos/stream", (req, res) => {
+    const courseId = String(req.query.courseId || "");
+    const lessonId = String(req.query.lessonId || "");
+    const exp = Number(req.query.exp || 0);
+    const sig = String(req.query.sig || "");
+    const authed = getAuthUser(req);
+    const validTicket = verifyVideoTicket(`${courseId}|${lessonId}`, exp, sig);
+    if (!authed && !validTicket) {
+      res.status(403).json({ ok: false, error: "Video access expired or unauthorized." });
+      return;
+    }
+
+    const course = db.courses.find((c) => c.id === courseId);
+    const lesson = (course?.lessons || []).find((l: JsonRow) => l.id === lessonId);
+    const url = String(lesson?.videoUrl || "").trim();
+    if (!url) {
+      res.status(404).json({ ok: false, error: "Video not found." });
+      return;
+    }
+
+    if (isVercelBlobUrl(url)) {
+      res.redirect(302, url);
+      return;
+    }
+
+    if (!url.startsWith("/api/course-videos/") || isReadOnlyRuntime()) {
+      res.status(404).json({ ok: false, error: "Video file not found." });
+      return;
+    }
+
+    const fileName = path.basename(url);
+    const baseDir = path.resolve(VIDEO_UPLOAD_DIR);
+    const fullPath = path.resolve(baseDir, fileName);
+    if (!fullPath.startsWith(baseDir + path.sep) || !fs.existsSync(fullPath)) {
+      res.status(404).json({ ok: false, error: "Video file not found." });
+      return;
+    }
+
+    const stat = fs.statSync(fullPath);
+    const range = req.headers.range;
+    const mime = fileName.endsWith(".webm") ? "video/webm" : "video/mp4";
+    if (range) {
+      const [startStr, endStr] = range.replace(/bytes=/, "").split("-");
+      const start = parseInt(startStr, 10);
+      const end = endStr ? parseInt(endStr, 10) : stat.size - 1;
+      res.writeHead(206, {
+        "Content-Range": `bytes ${start}-${end}/${stat.size}`,
+        "Accept-Ranges": "bytes",
+        "Content-Length": end - start + 1,
+        "Content-Type": mime,
+      });
+      fs.createReadStream(fullPath, { start, end }).pipe(res);
+    } else {
+      res.writeHead(200, { "Content-Length": stat.size, "Content-Type": mime });
+      fs.createReadStream(fullPath).pipe(res);
+    }
   });
 
   app.get("/api/course-videos/:fileName", (req, res) => {
@@ -2686,13 +3016,18 @@ function createApp() {
     const exp = Number(req.query.exp || 0);
     const sig = String(req.query.sig || "");
     const authed = getAuthUser(req);
-    const validTicket = Boolean(exp > Date.now() && sig && sig === signVideoTicket(fileName, exp));
+    const validTicket = verifyVideoTicket(fileName, exp, sig);
     if (!authed && !validTicket) {
       res.status(403).json({ ok: false, error: "Video access expired or unauthorized." });
       return;
     }
-    const fullPath = path.join(VIDEO_UPLOAD_DIR, fileName);
-    if (!fs.existsSync(fullPath)) {
+    if (isReadOnlyRuntime()) {
+      res.status(404).json({ ok: false, error: "Local disk video streaming is unavailable in serverless mode." });
+      return;
+    }
+    const baseDir = path.resolve(VIDEO_UPLOAD_DIR);
+    const fullPath = path.resolve(baseDir, fileName);
+    if (!fullPath.startsWith(baseDir + path.sep) || !fs.existsSync(fullPath)) {
       res.status(404).json({ ok: false, error: "Video file not found." });
       return;
     }
@@ -3444,51 +3779,29 @@ function createApp() {
 }
 
 export async function startServer(options: { apiOnly?: boolean } = {}) {
-  const connected = await connectMongo();
-  if (connected) {
-    const mongoState = await hydrateStateFromMongo(db as unknown as Record<string, any>);
-    if (mongoState) {
-      db = normalizeDb(mongoState);
-    }
-  }
+  await ensureServerlessReady(true);
 
-  // Always seed Super Admin from environment variables (and lock out public Super Admin registration)
-  const seedResult = ensureSeededSuperAdmin(db, hashPasswordScrypt);
-  if (seedResult.seeded) {
-    console.log(`[Auth] Super Admin seeded in database (${seedResult.email})`);
-  }
-  saveDb();
-
-  const app = createApp();
+  const apiOnly = Boolean(options.apiOnly || ENV.IS_VERCEL || process.env.API_ONLY === "true");
+  const app = createApp({ apiOnly });
   const isProd = ENV.NODE_ENV === "production";
-  const frontendAssetsDir = path.resolve(process.cwd(), "frontend/src/assets");
-  if (fs.existsSync(frontendAssetsDir)) {
-    app.use("/src/assets", express.static(frontendAssetsDir));
-  }
 
-  if (!options.apiOnly) {
-    if (!isProd) {
-      const { createServer: createViteServer } = await import("vite");
-      const vite = await createViteServer({
-        server: { middlewareMode: true },
-        appType: "spa",
-      });
-      app.use(vite.middlewares);
-    } else {
-      const distDir = path.resolve(process.cwd(), "dist");
-      if (fs.existsSync(distDir)) {
-        app.use(express.static(distDir));
-        app.get("*", (_req, res) => {
-          res.sendFile(path.join(distDir, "index.html"));
-        });
-      }
+  if (!apiOnly && !isProd) {
+    const frontendAssetsDir = path.resolve(process.cwd(), "frontend/src/assets");
+    if (fs.existsSync(frontendAssetsDir)) {
+      app.use("/src/assets", express.static(frontendAssetsDir));
     }
+    const { createServer: createViteServer } = await import("vite");
+    const vite = await createViteServer({
+      server: { middlewareMode: true },
+      appType: "spa",
+    });
+    app.use(vite.middlewares);
   }
 
   const port = ENV.PORT || 3000;
   app.listen(port, "0.0.0.0", () => {
     console.log(
-      `Web Learn Shop ${options.apiOnly ? "API " : ""}server running on http://0.0.0.0:${port} (${
+      `Web Learn Shop ${apiOnly ? "API " : ""}server running on http://0.0.0.0:${port} (${
         isMongoActive() ? "MongoDB" : "Local fallback"
       })`
     );

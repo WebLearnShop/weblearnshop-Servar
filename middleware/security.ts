@@ -16,7 +16,9 @@ export function buildHelmetMiddleware() {
 }
 
 export function buildCorsMiddleware() {
-  const allowedOrigins = new Set<string>();
+  const allowedOrigins = new Set<string>([
+    "https://weblearnshop.vercel.app",
+  ]);
   const addOrigin = (raw: string) => {
     const s = raw.trim();
     if (!s) return;
@@ -45,7 +47,7 @@ export function buildCorsMiddleware() {
         callback(null, true);
         return;
       }
-      // Allow localhost dev and AI Studio preview hostnames
+      // Allow localhost dev, AI Studio preview, and Vercel preview/production hostnames
       try {
         const u = new URL(origin);
         if (

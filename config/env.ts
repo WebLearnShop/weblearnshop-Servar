@@ -3,6 +3,7 @@ import crypto from "node:crypto";
 
 export const ENV = {
   NODE_ENV: process.env.NODE_ENV || "development",
+  IS_VERCEL: process.env.VERCEL === "1",
   PORT: Number(process.env.PORT || 3000),
   APP_URL: (process.env.APP_URL || "").trim(),
   CORS_ORIGIN: (process.env.CORS_ORIGIN || "").trim(),
@@ -15,4 +16,5 @@ export const ENV = {
   COURSE_ACTION_PASSCODE: (process.env.COURSE_ACTION_PASSCODE || "").trim(),
   VIDEO_TICKET_SECRET: (process.env.VIDEO_TICKET_SECRET || "").trim() || crypto.randomBytes(32).toString("hex"),
   GEMINI_API_KEY: (process.env.GEMINI_API_KEY || "").trim(),
+  BLOB_READ_WRITE_TOKEN: (process.env.BLOB_READ_WRITE_TOKEN || "").trim(),
 };

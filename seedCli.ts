@@ -3,7 +3,7 @@ import mongoose from "mongoose";
 import { ENV } from "./config/env.ts";
 import { connectMongo, flushStateToMongoNow, hydrateStateFromMongo, isMongoActive } from "./db/mongo.ts";
 import { ensureSeededSuperAdmin, hashPasswordScrypt } from "./db/seedAdmin.ts";
-import { getDbSnapshot, persistDbSnapshot } from "./serverApp.ts";
+import { flushPendingMongoWrites, getDbSnapshot, persistDbSnapshot } from "./serverApp.ts";
 
 async function runSeed() {
   if (!ENV.SUPER_ADMIN_EMAIL || !ENV.SUPER_ADMIN_PASSWORD) {
@@ -29,7 +29,8 @@ async function runSeed() {
   const result = ensureSeededSuperAdmin(state, hashPasswordScrypt);
   persistDbSnapshot(state);
   if (isMongoActive()) {
-    await flushStateToMongoNow(state);
+    await flushPendingMongoWrites();
+    await flushStateToMongoNow(state, true);
     await mongoose.disconnect();
   }
 

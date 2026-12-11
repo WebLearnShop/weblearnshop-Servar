@@ -1,0 +1,34 @@
+{
+  "name": "weblearnshop-backend",
+  "private": true,
+  "version": "1.0.0",
+  "type": "module",
+  "engines": { "node": ">=20" },
+  "scripts": {
+    "dev": "API_ONLY=true tsx watch index.ts",
+    "start": "API_ONLY=true tsx index.ts",
+    "build": "esbuild api/_entry.ts --bundle --platform=node --format=esm --packages=external --outfile=api/index.js",
+    "typecheck": "tsc --noEmit",
+    "seed:admin": "tsx seedCli.ts",
+    "migrate": "tsx migrateJsonToMongo.ts"
+  },
+  "dependencies": {
+    "@google/genai": "^1.0.0",
+    "@vercel/blob": "^2.0.0",
+    "cors": "^2.8.5",
+    "dotenv": "^16.4.5",
+    "express": "^4.21.2",
+    "express-rate-limit": "^7.5.0",
+    "helmet": "^8.0.0",
+    "mongoose": "^8.9.0",
+    "zod": "^3.24.0"
+  },
+  "devDependencies": {
+    "@types/cors": "^2.8.17",
+    "@types/express": "^4.17.21",
+    "@types/node": "^22.14.0",
+    "esbuild": "^0.25.0",
+    "tsx": "^4.19.0",
+    "typescript": "^5.7.0"
+  }
+}
