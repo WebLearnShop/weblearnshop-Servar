@@ -18,7 +18,7 @@ npm run dev            # http://localhost:3000
 ## After changing code
 `api/index.js` is a bundled build of `serverApp.ts`. After editing any backend code run:
 ```bash
-npm run build
+npm run build:api
 ```
 and commit the updated `api/index.js`.
 

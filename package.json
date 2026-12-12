@@ -7,7 +7,7 @@
   "scripts": {
     "dev": "API_ONLY=true tsx watch index.ts",
     "start": "API_ONLY=true tsx index.ts",
-    "build": "esbuild api/_entry.ts --bundle --platform=node --format=esm --packages=external --outfile=api/index.js",
+    "build:api": "esbuild api/_entry.ts --bundle --platform=node --format=esm --packages=external --outfile=api/index.js",
     "typecheck": "tsc --noEmit",
     "seed:admin": "tsx seedCli.ts",
     "migrate": "tsx migrateJsonToMongo.ts"
